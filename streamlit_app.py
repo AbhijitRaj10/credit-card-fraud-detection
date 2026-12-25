@@ -8,7 +8,7 @@ import streamlit as st
 from xgboost import XGBClassifier
 
 st.set_page_config(
-    page_title="Credit Card Fraud Detection — 3-Tier Triage",
+    page_title="Credit Card Fraud Detection — Ops Triage Console",
     page_icon="🛡️",
     layout="wide",
 )
@@ -55,103 +55,133 @@ TOP_DISPLAY_FEATURES = [
 ]
 
 
-def score_row(row_df: pd.DataFrame) -> dict:
-    X = row_df[FEATURE_COLS].fillna(TRAIN_MEDIANS)
-    xgb_prob = float(xgb_model.predict_proba(X)[:, 1][0])
-    iso_raw = float(iso_model.decision_function(scaler.transform(X))[0])
-    iso_score = float(np.clip((-iso_raw + 0.25) / 0.50, 0.0, 1.0))
-    hybrid_score = XGB_WEIGHT * xgb_prob + ISO_WEIGHT * iso_score
+def score_batch(df: pd.DataFrame) -> pd.DataFrame:
+    X = df[FEATURE_COLS].fillna(TRAIN_MEDIANS)
+    xgb_probs = xgb_model.predict_proba(X)[:, 1]
+    iso_raw = -iso_model.decision_function(scaler.transform(X))
+    iso_scores = np.clip((iso_raw + 0.25) / 0.50, 0.0, 1.0)
+    hybrid_scores = XGB_WEIGHT * xgb_probs + ISO_WEIGHT * iso_scores
 
-    if hybrid_score >= DECLINE_THRESH:
-        decision = "DECLINE (High Risk)"
-        action = "Hard block transaction and trigger fraud alert."
-        level = "error"
-    elif hybrid_score >= REVIEW_THRESH:
-        decision = "REVIEW (Medium Risk)"
-        action = "Step-up verification (OTP / 3DS authentication)."
-        level = "warning"
+    decisions = np.where(
+        hybrid_scores >= DECLINE_THRESH,
+        "DECLINE",
+        np.where(hybrid_scores >= REVIEW_THRESH, "REVIEW", "APPROVE"),
+    )
+
+    amt_vals = (
+        df["TransactionAmt"].round(2).values
+        if "TransactionAmt" in df.columns
+        else np.zeros(len(df))
+    )
+
+    return pd.DataFrame(
+        {
+            "Tx_ID": [f"TX-{i + 1:03d}" for i in range(len(df))],
+            "Amount": amt_vals,
+            "Hybrid_Risk": np.round(hybrid_scores, 4),
+            "XGBoost_Prob": np.round(xgb_probs, 4),
+            "IsoForest_Anomaly": np.round(iso_scores, 4),
+            "Decision": decisions,
+            "_row_idx": np.arange(len(df)),
+        }
+    )
+
+
+def render_case_verdict(decision: str, hybrid: float, xgb_p: float, iso_s: float):
+    if decision == "DECLINE":
+        st.error("**DECLINE (High Risk)** — Hard block transaction and trigger fraud alert.")
+    elif decision == "REVIEW":
+        st.warning("**REVIEW (Medium Risk)** — Step-up verification (OTP / 3DS authentication).")
     else:
-        decision = "APPROVE (Low Risk)"
-        action = "Frictionless approval."
-        level = "success"
-
-    return {
-        "decision": decision,
-        "action": action,
-        "level": level,
-        "hybrid_score": hybrid_score,
-        "xgb_prob": xgb_prob,
-        "iso_score": iso_score,
-    }
-
-
-def render_result(res: dict):
-    banner = f"**{res['decision']}** — {res['action']}"
-    if res["level"] == "error":
-        st.error(banner)
-    elif res["level"] == "warning":
-        st.warning(banner)
-    else:
-        st.success(banner)
+        st.success("**APPROVE (Low Risk)** — Frictionless approval.")
 
     c1, c2, c3 = st.columns(3)
     c1.metric(
         "Hybrid Risk Score",
-        f"{res['hybrid_score']:.4f}",
+        f"{hybrid:.4f}",
         help=f"Review ≥ {REVIEW_THRESH:.2f} | Decline ≥ {DECLINE_THRESH:.2f}",
     )
-    c2.metric(f"XGBoost Probability ({int(XGB_WEIGHT * 100)}%)", f"{res['xgb_prob']:.4f}")
-    c3.metric(f"Isolation Forest Anomaly ({int(ISO_WEIGHT * 100)}%)", f"{res['iso_score']:.4f}")
+    c2.metric(f"XGBoost Probability ({int(XGB_WEIGHT * 100)}%)", f"{xgb_p:.4f}")
+    c3.metric(f"Isolation Forest Anomaly ({int(ISO_WEIGHT * 100)}%)", f"{iso_s:.4f}")
 
 
-# --- UI Header ---
-st.title("Credit Card Fraud & Transaction Anomaly Detection")
+# --- Header ---
+st.title("Credit Card Fraud Detection — Ops Triage Console")
 st.markdown(
-    "Hybrid **XGBoost (90%) + Isolation Forest (10%)** scoring trained on **IEEE-CIS (~590k transactions)** "
-    "with a **3-tier business triage** engine (`Approve` / `Review via OTP` / `Decline`)."
+    "Live **XGBoost (90%) + Isolation Forest (10%)** scoring engine trained on **590k+ IEEE-CIS transactions** "
+    "with a **3-tier decision policy** (`Approve` / `Review via OTP` / `Decline`)."
 )
 
-tab1, tab2 = st.tabs(["Sample Test Transactions", "Manual Feature Simulator"])
+tab1, tab2 = st.tabs(["Fraud-Ops Triage Queue", "What-If Feature Simulator"])
 
 with tab1:
-    tiers = [
-        score_row(samples_df.iloc[[i]])["decision"].split()[0]
-        for i in range(len(samples_df))
-    ]
-    tier_filter = st.radio(
-        "Filter by Triage Tier",
-        ["All", "APPROVE", "REVIEW", "DECLINE"],
-        horizontal=True,
-    )
-    valid_indices = [
-        i for i, t in enumerate(tiers) if tier_filter == "All" or t == tier_filter
-    ]
-    if not valid_indices:
-        st.info(f"No sample transactions in the {tier_filter} tier.")
-    else:
-        row_idx = st.selectbox(
-            "Select Sample Transaction",
-            valid_indices,
-            format_func=lambda i: f"Row {i} — {tiers[i]}",
-        )
-        row_df = samples_df.iloc[[row_idx]]
-        res = score_row(row_df)
-        render_result(res)
+    scored_df = score_batch(samples_df).sort_values("Hybrid_Risk", ascending=False).reset_index(drop=True)
 
-        st.subheader("Key Feature Values")
-        display_cols = [c for c in TOP_DISPLAY_FEATURES if c in row_df.columns]
-        feat_table = pd.DataFrame(
-            {"Feature": display_cols, "Value": [row_df.iloc[0][c] for c in display_cols]}
-        )
-        st.dataframe(feat_table, width="stretch", hide_index=True)
+    total_n = len(scored_df)
+    n_approve = int((scored_df["Decision"] == "APPROVE").sum())
+    n_review = int((scored_df["Decision"] == "REVIEW").sum())
+    n_decline = int((scored_df["Decision"] == "DECLINE").sum())
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Held-Out Batch Scored", f"{total_n} txns")
+    k2.metric("Approved (Frictionless)", f"{n_approve} ({n_approve / total_n:.0%})")
+    k3.metric("Review Queue (OTP / 3DS)", f"{n_review} ({n_review / total_n:.0%})")
+    k4.metric("Hard Declined (Blocked)", f"{n_decline} ({n_decline / total_n:.0%})")
+
+    st.subheader("Live Scored Transaction Queue")
+    st.caption("Ranked highest-to-lowest risk, mirroring a real-time fraud desk prioritization queue.")
+
+    display_queue = scored_df.drop(columns=["_row_idx"])
+    st.dataframe(
+        display_queue,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Tx_ID": st.column_config.TextColumn("Transaction ID"),
+            "Amount": st.column_config.NumberColumn("Amount ($)", format="$%.2f"),
+            "Hybrid_Risk": st.column_config.ProgressColumn(
+                "Hybrid Risk",
+                min_value=0.0,
+                max_value=1.0,
+                format="%.4f",
+            ),
+            "XGBoost_Prob": st.column_config.NumberColumn("XGBoost (90%)", format="%.4f"),
+            "IsoForest_Anomaly": st.column_config.NumberColumn("IsoForest (10%)", format="%.4f"),
+            "Decision": st.column_config.TextColumn("Triage Action"),
+        },
+    )
+
+    st.divider()
+    st.subheader("Case Deep-Dive Inspector")
+
+    selected_tx = st.selectbox(
+        "Select a Transaction ID from the queue to inspect its risk breakdown & key drivers",
+        scored_df["Tx_ID"].tolist(),
+        format_func=lambda tx: f"{tx}  |  ${scored_df.loc[scored_df['Tx_ID'] == tx, 'Amount'].values[0]:.2f}",
+    )
+
+    case = scored_df.loc[scored_df["Tx_ID"] == selected_tx].iloc[0]
+    render_case_verdict(
+        case["Decision"],
+        float(case["Hybrid_Risk"]),
+        float(case["XGBoost_Prob"]),
+        float(case["IsoForest_Anomaly"]),
+    )
+
+    raw_row = samples_df.iloc[int(case["_row_idx"])]
+    display_cols = [c for c in TOP_DISPLAY_FEATURES if c in samples_df.columns]
+    feat_table = pd.DataFrame(
+        {"Feature": display_cols, "Observed Value": [raw_row[c] for c in display_cols]}
+    )
+    st.dataframe(feat_table, width="stretch", hide_index=True)
 
 with tab2:
     st.markdown(
-        "Adjust top SHAP risk drivers below to see how scores and triage tiers respond "
-        "(remaining features stay anchored at training medians)."
+        "Stress-test the scoring engine by adjusting top SHAP risk drivers below "
+        "(remaining 358 features stay anchored at training medians)."
     )
     col1, col2, col3, col4 = st.columns(4)
-    tx_amt = col1.number_input("TransactionAmt", value=float(TRAIN_MEDIANS.get("TransactionAmt", 68.0)))
+    tx_amt = col1.number_input("TransactionAmt ($)", value=float(TRAIN_MEDIANS.get("TransactionAmt", 68.0)))
     card1_freq = col2.number_input("card1_freq", value=float(TRAIN_MEDIANS.get("card1_freq", 100.0)))
     c13 = col3.number_input("C13", value=float(TRAIN_MEDIANS.get("C13", 3.0)))
     c1 = col4.number_input("C1", value=float(TRAIN_MEDIANS.get("C1", 1.0)))
@@ -161,7 +191,7 @@ with tab2:
     d1 = col6.number_input("D1", value=float(TRAIN_MEDIANS.get("D1", 0.0)))
     v258 = col7.number_input("V258", value=float(TRAIN_MEDIANS.get("V258", 0.0)))
 
-    if st.button("Simulate Risk Score", type="primary"):
+    if st.button("Run Risk Simulation", type="primary"):
         base = {col: TRAIN_MEDIANS.get(col, 0.0) for col in FEATURE_COLS}
         updates = {
             "TransactionAmt": tx_amt,
@@ -175,4 +205,10 @@ with tab2:
         for k, v in updates.items():
             if k in base:
                 base[k] = v
-        render_result(score_row(pd.DataFrame([base])))
+        sim = score_batch(pd.DataFrame([base])).iloc[0]
+        render_case_verdict(
+            sim["Decision"],
+            float(sim["Hybrid_Risk"]),
+            float(sim["XGBoost_Prob"]),
+            float(sim["IsoForest_Anomaly"]),
+        )
