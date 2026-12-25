@@ -114,21 +114,36 @@ st.markdown(
 tab1, tab2 = st.tabs(["Sample Test Transactions", "Manual Feature Simulator"])
 
 with tab1:
-    st.markdown(
-        "Pick a row from the stratified held-out test set: "
-        "**0–9** (`Approve`) · **10–19** (`Review`) · **20–29** (`Decline`)"
+    tiers = [
+        score_row(samples_df.iloc[[i]])["decision"].split()[0]
+        for i in range(len(samples_df))
+    ]
+    tier_filter = st.radio(
+        "Filter by Triage Tier",
+        ["All", "APPROVE", "REVIEW", "DECLINE"],
+        horizontal=True,
     )
-    row_idx = st.slider("Sample Row Index", 0, len(samples_df) - 1, 0)
-    row_df = samples_df.iloc[[row_idx]]
-    res = score_row(row_df)
-    render_result(res)
+    valid_indices = [
+        i for i, t in enumerate(tiers) if tier_filter == "All" or t == tier_filter
+    ]
+    if not valid_indices:
+        st.info(f"No sample transactions in the {tier_filter} tier.")
+    else:
+        row_idx = st.selectbox(
+            "Select Sample Transaction",
+            valid_indices,
+            format_func=lambda i: f"Row {i} — {tiers[i]}",
+        )
+        row_df = samples_df.iloc[[row_idx]]
+        res = score_row(row_df)
+        render_result(res)
 
-    st.subheader("Key Feature Values")
-    display_cols = [c for c in TOP_DISPLAY_FEATURES if c in row_df.columns]
-    feat_table = pd.DataFrame(
-        {"Feature": display_cols, "Value": [row_df.iloc[0][c] for c in display_cols]}
-    )
-    st.dataframe(feat_table, width="stretch", hide_index=True)
+        st.subheader("Key Feature Values")
+        display_cols = [c for c in TOP_DISPLAY_FEATURES if c in row_df.columns]
+        feat_table = pd.DataFrame(
+            {"Feature": display_cols, "Value": [row_df.iloc[0][c] for c in display_cols]}
+        )
+        st.dataframe(feat_table, width="stretch", hide_index=True)
 
 with tab2:
     st.markdown(
