@@ -1,5 +1,7 @@
 # Credit Card Fraud & Transaction Anomaly Detection
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit%20Ops%20Console-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://abhijith-credit-card-fraud-detection.streamlit.app/)
+
 An end-to-end fraud detection system trained on the **IEEE-CIS Fraud Detection** dataset (~590k transactions), combining supervised gradient boosting (**XGBoost**) with unsupervised anomaly detection (**Isolation Forest**), **SHAP** explainability, and a **3-tier business triage** interface built in **Gradio**.
 
 ## Problem & Business Motivation
