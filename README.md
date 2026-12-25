@@ -19,7 +19,7 @@ This project addresses both challenges by:
   - **Train:** 413,378 rows (3.52% fraud)
   - **Validation:** 88,581 rows (3.43% fraud)
   - **Test:** 88,581 rows (3.48% fraud)
-
+- **Data Note:** Raw Kaggle CSVs (`train_transaction.csv`, `train_identity.csv`) are excluded via `.gitignore` due to GitHub's 100 MB file limit. Download them from Kaggle to re-run the notebook; `app.py` runs out of the box using the pre-trained models and stratified test sample in `artifacts/`.
 ---
 
 ## Model Performance (Chronological Test Set)
