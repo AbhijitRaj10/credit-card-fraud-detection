@@ -87,7 +87,13 @@ def score_batch(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def render_case_verdict(decision: str, hybrid: float, xgb_p: float, iso_s: float):
+def render_case_verdict(
+    decision: str,
+    hybrid: float,
+    xgb_p: float,
+    iso_s: float,
+    deltas: tuple[float, float, float] | None = None,
+):
     if decision == "DECLINE":
         st.error("**DECLINE (High Risk)** — Hard block transaction and trigger fraud alert.")
     elif decision == "REVIEW":
@@ -96,13 +102,42 @@ def render_case_verdict(decision: str, hybrid: float, xgb_p: float, iso_s: float
         st.success("**APPROVE (Low Risk)** — Frictionless approval.")
 
     c1, c2, c3 = st.columns(3)
-    c1.metric(
-        "Hybrid Risk Score",
-        f"{hybrid:.4f}",
-        help=f"Review ≥ {REVIEW_THRESH:.2f} | Decline ≥ {DECLINE_THRESH:.2f}",
-    )
-    c2.metric(f"XGBoost Probability ({int(XGB_WEIGHT * 100)}%)", f"{xgb_p:.4f}")
-    c3.metric(f"Isolation Forest Anomaly ({int(ISO_WEIGHT * 100)}%)", f"{iso_s:.4f}")
+    if deltas is not None:
+        d_hyb, d_xgb, d_iso = deltas
+        c1.metric(
+            "Hybrid Risk Score",
+            f"{hybrid:.4f}",
+            delta=f"{d_hyb:+.4f}",
+            delta_color="inverse",
+            help=f"Review ≥ {REVIEW_THRESH:.2f} | Decline ≥ {DECLINE_THRESH:.2f}",
+        )
+        c2.metric(
+            f"XGBoost Probability ({int(XGB_WEIGHT * 100)}%)",
+            f"{xgb_p:.4f}",
+            delta=f"{d_xgb:+.4f}",
+            delta_color="inverse",
+        )
+        c3.metric(
+            f"Isolation Forest Anomaly ({int(ISO_WEIGHT * 100)}%)",
+            f"{iso_s:.4f}",
+            delta=f"{d_iso:+.4f}",
+            delta_color="inverse",
+        )
+    else:
+        c1.metric(
+            "Hybrid Risk Score",
+            f"{hybrid:.4f}",
+            help=f"Review ≥ {REVIEW_THRESH:.2f} | Decline ≥ {DECLINE_THRESH:.2f}",
+        )
+        c2.metric(f"XGBoost Probability ({int(XGB_WEIGHT * 100)}%)", f"{xgb_p:.4f}")
+        c3.metric(f"Isolation Forest Anomaly ({int(ISO_WEIGHT * 100)}%)", f"{iso_s:.4f}")
+
+
+def safe_val(row: pd.Series, col: str, fallback: float) -> float:
+    val = row.get(col, np.nan)
+    if pd.isna(val):
+        return float(TRAIN_MEDIANS.get(col, fallback))
+    return float(val)
 
 
 # --- Header ---
@@ -112,11 +147,11 @@ st.markdown(
     "with a **3-tier decision policy** (`Approve` / `Review via OTP` / `Decline`)."
 )
 
-tab1, tab2 = st.tabs(["Fraud-Ops Triage Queue", "What-If Feature Simulator"])
+scored_df = score_batch(samples_df).sort_values("Hybrid_Risk", ascending=False).reset_index(drop=True)
+
+tab1, tab2 = st.tabs(["Fraud-Ops Triage Queue", "Counterfactual Stress-Tester"])
 
 with tab1:
-    scored_df = score_batch(samples_df).sort_values("Hybrid_Risk", ascending=False).reset_index(drop=True)
-
     total_n = len(scored_df)
     n_approve = int((scored_df["Decision"] == "APPROVE").sum())
     n_review = int((scored_df["Decision"] == "REVIEW").sum())
@@ -177,38 +212,66 @@ with tab1:
 
 with tab2:
     st.markdown(
-        "Stress-test the scoring engine by adjusting top SHAP risk drivers below "
-        "(remaining 358 features stay anchored at training medians)."
+        "Pick any real transaction from the held-out queue and perturb its top SHAP risk drivers "
+        "to see how the live hybrid score and triage decision shift."
     )
+
+    review_rows = scored_df.index[scored_df["Decision"] == "REVIEW"].tolist()
+    default_idx = review_rows[0] if review_rows else 0
+
+    base_tx = st.selectbox(
+        "Baseline Transaction",
+        scored_df["Tx_ID"].tolist(),
+        index=default_idx,
+        format_func=lambda tx: (
+            f"{tx}  |  ${scored_df.loc[scored_df['Tx_ID'] == tx, 'Amount'].values[0]:.2f}  "
+            f"(Baseline: {scored_df.loc[scored_df['Tx_ID'] == tx, 'Decision'].values[0]} · "
+            f"{scored_df.loc[scored_df['Tx_ID'] == tx, 'Hybrid_Risk'].values[0]:.4f})"
+        ),
+    )
+
+    base_case = scored_df.loc[scored_df["Tx_ID"] == base_tx].iloc[0]
+    orig_row = samples_df.iloc[int(base_case["_row_idx"])].copy()
+
     col1, col2, col3, col4 = st.columns(4)
-    tx_amt = col1.number_input("TransactionAmt ($)", value=float(TRAIN_MEDIANS.get("TransactionAmt", 68.0)))
-    card1_freq = col2.number_input("card1_freq", value=float(TRAIN_MEDIANS.get("card1_freq", 100.0)))
-    c13 = col3.number_input("C13", value=float(TRAIN_MEDIANS.get("C13", 3.0)))
-    c1 = col4.number_input("C1", value=float(TRAIN_MEDIANS.get("C1", 1.0)))
+    tx_amt = col1.number_input("TransactionAmt ($)", value=safe_val(orig_row, "TransactionAmt", 68.0), key=f"{base_tx}_amt")
+    card1_freq = col2.number_input("card1_freq", value=safe_val(orig_row, "card1_freq", 100.0), key=f"{base_tx}_c1f")
+    c13 = col3.number_input("C13", value=safe_val(orig_row, "C13", 3.0), key=f"{base_tx}_c13")
+    c1 = col4.number_input("C1", value=safe_val(orig_row, "C1", 1.0), key=f"{base_tx}_c1")
 
     col5, col6, col7 = st.columns(3)
-    c14 = col5.number_input("C14", value=float(TRAIN_MEDIANS.get("C14", 1.0)))
-    d1 = col6.number_input("D1", value=float(TRAIN_MEDIANS.get("D1", 0.0)))
-    v258 = col7.number_input("V258", value=float(TRAIN_MEDIANS.get("V258", 0.0)))
+    c14 = col5.number_input("C14", value=safe_val(orig_row, "C14", 1.0), key=f"{base_tx}_c14")
+    d1 = col6.number_input("D1", value=safe_val(orig_row, "D1", 0.0), key=f"{base_tx}_d1")
+    v258 = col7.number_input("V258", value=safe_val(orig_row, "V258", 0.0), key=f"{base_tx}_v258")
 
-    if st.button("Run Risk Simulation", type="primary"):
-        base = {col: TRAIN_MEDIANS.get(col, 0.0) for col in FEATURE_COLS}
-        updates = {
-            "TransactionAmt": tx_amt,
-            "card1_freq": card1_freq,
-            "C13": c13,
-            "C1": c1,
-            "C14": c14,
-            "D1": d1,
-            "V258": v258,
-        }
-        for k, v in updates.items():
-            if k in base:
-                base[k] = v
-        sim = score_batch(pd.DataFrame([base])).iloc[0]
-        render_case_verdict(
-            sim["Decision"],
-            float(sim["Hybrid_Risk"]),
-            float(sim["XGBoost_Prob"]),
-            float(sim["IsoForest_Anomaly"]),
-        )
+    sim_row = orig_row.copy()
+    updates = {
+        "TransactionAmt": tx_amt,
+        "card1_freq": card1_freq,
+        "C13": c13,
+        "C1": c1,
+        "C14": c14,
+        "D1": d1,
+        "V258": v258,
+    }
+    for k, v in updates.items():
+        if k in sim_row.index:
+            sim_row[k] = v
+
+    sim = score_batch(pd.DataFrame([sim_row])).iloc[0]
+
+    if sim["Decision"] != base_case["Decision"]:
+        st.info(f"**Triage Tier Shifted:** `{base_case['Decision']}` → `{sim['Decision']}`")
+
+    deltas = (
+        float(sim["Hybrid_Risk"]) - float(base_case["Hybrid_Risk"]),
+        float(sim["XGBoost_Prob"]) - float(base_case["XGBoost_Prob"]),
+        float(sim["IsoForest_Anomaly"]) - float(base_case["IsoForest_Anomaly"]),
+    )
+    render_case_verdict(
+        sim["Decision"],
+        float(sim["Hybrid_Risk"]),
+        float(sim["XGBoost_Prob"]),
+        float(sim["IsoForest_Anomaly"]),
+        deltas=deltas,
+    )
